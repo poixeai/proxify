@@ -48,7 +48,13 @@ func main() {
 
 	// init gin
 	r := gin.New()
-	r.SetTrustedProxies(nil)
+	// nginx runs on the same host and proxies to 127.0.0.1:7777.
+	// Trust only loopback: X-Forwarded-For from anything else is ignored,
+	// so clients cannot spoof their IP.
+	if err := r.SetTrustedProxies([]string{"127.0.0.1", "::1"}); err != nil {
+		logger.Errorf("failed to set trusted proxies: %v", err)
+		return
+	}
 
 	// Inject authCfg into Gin context
 	r.Use(func(c *gin.Context) {
