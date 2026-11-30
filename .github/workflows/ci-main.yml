@@ -4,7 +4,8 @@ on:
   workflow_dispatch:
   push:
     tags:
-      - 'v*'    
+      # - 'v*'
+      - 'none'
 
 env:
   APP_NAME: proxify
@@ -19,7 +20,7 @@ jobs:
       tag: ${{ github.ref_name }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # ---- ensure run is based on tag
       - name: Ensure run is based on tag
@@ -93,7 +94,7 @@ jobs:
     concurrency: production
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           sparse-checkout: |
             deploy.sh

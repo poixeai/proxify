@@ -16,5 +16,5 @@ services:
       - .env                    # load environment variables from .env file
     volumes:
       - ./routes.json:/app/routes.json  # hot reload routes config
-      - ./log:/app/log                  # output logs
+      - ./log:/var/log/proxify          # output logs (LOG_DIR=/var/log/proxify)
     restart: unless-stopped

@@ -1,0 +1,189 @@
+name: Shipit [proxify] # [PROJECT]
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+      - 'go-v*'
+
+permissions:
+  contents: read
+
+env:
+  PROJECT: proxify # [PROJECT] shipit.yaml 里的项目名
+  ASSET: proxify   # [PROJECT] 二进制名 = 包名前缀（= shipit.yaml 的 asset，缺省为项目名）
+  APP_DIR: .    # [PROJECT] Go 模块所在子目录（go.mod 所在处）
+  MAIN: .            # [PROJECT] 相对 APP_DIR 的 main 包路径，如 . 或 ./cmd/api
+  TIMEOUT: '600'     # 等待 shipit 完成（含健康检查）的秒数
+  NODE_VERSION: '24' # [PROJECT] 前端 Node 版本（同 Dockerfile / ci-main.yml）
+
+jobs:
+  release:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sums: ${{ steps.build.outputs.sums }} # 本项目的 checksums 条目，供 verify 校验/补回
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: ${{ env.APP_DIR }}
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ env.APP_DIR }}/go.mod
+          cache-dependency-path: ${{ env.APP_DIR }}/go.sum
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # 前端必须先构建：static.go 里 //go:embed web/dist/* 是编译期检查
+      - name: Build frontend (vite → web/dist)
+        working-directory: web
+        run: |
+          set -euo pipefail
+          npm ci --legacy-peer-deps
+          npm run build
+
+      - name: Verify frontend output
+        run: |
+          set -euo pipefail
+          test -f web/dist/index.html || { echo "::error::web/dist/index.html not found"; exit 1; }
+
+      - name: Build & package (amd64 + arm64)
+        id: build
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # embed 依赖 web/dist，缺失则提前给出可读错误而不是让 go build 报 pattern 错
+          test -d web/dist || { echo "::error::web/dist missing, did the frontend step run?"; exit 1; }
+          mkdir -p dist
+          pids=()
+          for arch in amd64 arm64; do
+            (
+              CGO_ENABLED=0 GOOS=linux GOARCH=$arch \
+                go build -trimpath -buildvcs=false -ldflags "-s -w" -o "build-$arch/$ASSET" "$MAIN"
+              tar -czf "dist/$ASSET-$TAG-linux-$arch.tar.gz" -C "build-$arch" .
+            ) &
+            pids+=($!)
+          done
+          for p in "${pids[@]}"; do wait "$p"; done
+          (cd dist && sha256sum -- *.tar.gz | tee checksums.txt)
+          { echo 'sums<<EOF'; cat dist/checksums.txt; echo EOF; } >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "$TAG" --generate-notes >/dev/null 2>&1 \
+            || gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" dist/*.tar.gz --clobber
+
+          ok=0
+          for i in 1 2 3 4 5; do
+            rm -rf old new chk && mkdir old new chk
+            if gh release view "$TAG" --json assets -q '.assets[].name' | grep -qx checksums.txt; then
+              gh release download "$TAG" -p checksums.txt -D old
+            else
+              : > old/checksums.txt
+            fi
+            awk 'NR==FNR { mine[$2]=1; next } !($2 in mine)' dist/checksums.txt old/checksums.txt > new/checksums.txt
+            cat dist/checksums.txt >> new/checksums.txt
+            gh release upload "$TAG" new/checksums.txt --clobber
+
+            gh release download "$TAG" -p checksums.txt -D chk
+            if [ -z "$(comm -23 <(sort dist/checksums.txt) <(sort chk/checksums.txt))" ]; then ok=1; break; fi
+            echo "checksums.txt 被并发上传覆盖，重试 ($i/5)"; sleep $((RANDOM % 4 + 1))
+          done
+          [ "$ok" = 1 ] || { echo "::error::checksums.txt 合并失败"; exit 1; }
+
+  # 多个 workflow 共用同一个 Release（如 v* 同时触发三个服务）会并发「读-改-写」checksums.txt，
+  # 可能互相覆盖掉对方的条目。部署前确认本项目条目都在，缺了就补回（连续 2 次确认才放行）。
+  verify:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      SUMS: ${{ needs.release.outputs.sums }}
+    steps:
+      - name: Ensure checksums.txt keeps this project's entries
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$SUMS" > mine.txt
+          good=0
+          for i in 1 2 3 4 5 6 7 8; do
+            rm -rf cur new && mkdir cur new
+            gh release download "$TAG" -p checksums.txt -D cur
+            if [ -z "$(comm -23 <(sort mine.txt) <(sort cur/checksums.txt))" ]; then
+              good=$((good + 1))
+              if [ "$good" -ge 2 ]; then echo "checksums.txt OK"; exit 0; fi
+            else
+              good=0
+              echo "checksums.txt 缺少本项目条目，补回 ($i/8)"
+              awk 'NR==FNR { mine[$2]=1; next } !($2 in mine)' mine.txt cur/checksums.txt > new/checksums.txt
+              cat mine.txt >> new/checksums.txt
+              gh release upload "$TAG" new/checksums.txt --clobber
+            fi
+            sleep 8
+          done
+          echo "::error::checksums.txt 无法稳定包含本项目条目"; exit 1
+
+  deploy:
+    needs: [release, verify]
+    if: ${{ !cancelled() && (needs.release.result == 'success' || needs.release.result == 'skipped') && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
+    name: deploy → ${{ matrix.host }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: ${{ github.workflow }}-${{ matrix.host }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include: # [HOSTS] 一组=一台机器；只留一行=单机部署，多行=多机部署
+          - { host: contabo-plus, url: SHIPIT_URL_C_PLUS, secret: SHIPIT_SECRET_C_PLUS }
+          # - { host: audc08, url: SHIPIT_URL_08, secret: SHIPIT_SECRET_08 }
+    steps:
+      - name: Resolve action & tag
+        id: r
+        env:
+          ACTION: ${{ inputs.action || 'deploy' }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$ACTION" = rollback ]; then
+            tag="$INPUT_TAG"
+          else
+            [ "$REF_TYPE" = tag ] || { echo "::error::deploy 必须基于 tag"; exit 1; }
+            tag="$REF_NAME"
+          fi
+          echo "action=$ACTION" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: beyenpay/shipit@v1
+        with:
+          action: ${{ steps.r.outputs.action }}
+          tag: ${{ steps.r.outputs.tag }}
+          url: ${{ secrets[matrix.url] }}
+          secret: ${{ secrets[matrix.secret] }}
+          project: ${{ env.PROJECT }}
+          timeout: ${{ env.TIMEOUT }}

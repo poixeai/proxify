@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 
 	"github.com/fsnotify/fsnotify"
@@ -20,9 +22,14 @@ func WatchJSON(file string) {
 		return
 	}
 
+	base := filepath.Base(file)
+
 	go func() {
 		for event := range watcher.Events {
-			if event.Op&(fsnotify.Write|fsnotify.Create) != 0 {
+			if filepath.Base(event.Name) != base {
+				continue
+			}
+			if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) != 0 {
 				cfg, err := config.LoadRoutesConfig(file)
 				if err != nil {
 					logger.Errorf("[routes.json] file reload failed:", err)
@@ -40,13 +47,20 @@ func WatchJSON(file string) {
 		}
 	}()
 
-	if err := watcher.Add(file); err != nil {
-		logger.Warnf("watcher: file [%s] not found, skip watching", file)
+	// watch the directory instead of the file: editors/scp often replace the
+	// file by rename, which would leave the watcher on a deleted inode.
+	dir := filepath.Dir(file)
+	if err := watcher.Add(dir); err != nil {
+		logger.Warnf("watcher: dir [%s] not found, skip watching", dir)
 	}
 }
 
 func InitRoutesWatcher() error {
-	const file = "routes.json"
+	// ROUTES_FILE: path to routes config, default "routes.json" (relative to working dir)
+	file := strings.TrimSpace(os.Getenv("ROUTES_FILE"))
+	if file == "" {
+		file = "routes.json"
+	}
 
 	cfg, err := config.LoadRoutesConfig(file)
 	if err != nil {
@@ -64,7 +78,7 @@ func InitRoutesWatcher() error {
 			return err
 		}
 	} else {
-		logger.Infof("[routes.json] loaded successfully (%d routes)", len(cfg.Routes))
+		logger.Infof("[routes.json] loaded successfully from %s (%d routes)", file, len(cfg.Routes))
 	}
 
 	// validate routes
