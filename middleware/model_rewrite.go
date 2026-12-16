@@ -27,10 +27,21 @@ func ModelRewrite() gin.HandlerFunc {
 			return
 		}
 
-		// read original body
-		bodyBytes, err := io.ReadAll(c.Request.Body)
+		// read original body (bounded, to avoid unbounded memory use on huge bodies)
+		const maxRewriteBody = 8 << 20 // 8 MiB
+		bodyBytes, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRewriteBody+1))
 		if err != nil {
 			logger.Warnf("ModelRewrite: failed to read request body: %v", err)
+			c.Next()
+			return
+		}
+		if len(bodyBytes) > maxRewriteBody {
+			// body too large to rewrite: restore the full stream and pass through
+			origBody := c.Request.Body
+			c.Request.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(bodyBytes), origBody), origBody}
 			c.Next()
 			return
 		}

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"crypto/subtle"
 	"net"
 	"net/http"
 
@@ -42,7 +43,7 @@ func Auth() gin.HandlerFunc {
 		// ===== Token Auth =====
 		if cfg.TokenKey != "" {
 			token := c.GetHeader(cfg.TokenHeader)
-			if token == "" || token != cfg.TokenKey {
+			if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(cfg.TokenKey)) != 1 {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 					"error": "Invalid token",
 				})

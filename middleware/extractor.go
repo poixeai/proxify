@@ -11,17 +11,9 @@ func Extractor() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
 		top, sub := util.ExtractRoute(path)
-		query := c.Request.URL.RawQuery
 
-		if query != "" {
-			if sub == "" {
-				sub = "?" + query
-			} else {
-				sub = sub + "?" + query
-			}
-		}
-
-		// store top and sub path into context for later use
+		// store top and sub path into context for later use.
+		// query is kept on c.Request.URL.RawQuery and handled by ProxyHandler.
 		c.Set(ctx.TopRoute, top)
 		c.Set(ctx.SubPath, sub)
 

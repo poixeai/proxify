@@ -14,39 +14,78 @@ import (
 	"github.com/poixeai/proxify/util"
 )
 
+var proxyClient = &http.Client{
+	Timeout: 0, // no timeout, let ctx control it
+	Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DisableCompression:  true, // disable gzip, avoid stream cache
+		MaxIdleConnsPerHost: 50,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		// Never follow upstream redirects; return them to the client as-is.
+		return http.ErrUseLastResponse
+	},
+}
+
+// hop-by-hop headers must not be forwarded by a proxy (RFC 7230 §6.1)
+var hopByHopHeaders = map[string]bool{
+	"Connection":          true,
+	"Proxy-Connection":    true,
+	"Keep-Alive":          true,
+	"Proxy-Authenticate":  true,
+	"Proxy-Authorization": true,
+	"Te":                  true,
+	"Trailer":             true,
+	"Transfer-Encoding":   true,
+	"Upgrade":             true,
+}
+
+func isHopByHop(h http.Header, key string) bool {
+	if hopByHopHeaders[http.CanonicalHeaderKey(key)] {
+		return true
+	}
+	for _, v := range h.Values("Connection") {
+		for token := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func ProxyHandler(c *gin.Context) {
-	// build target URL
+	// build target URL (dot-segments normalized, must stay within target prefix)
 	targetEndpoint := c.GetString(ctx.TargetEndpoint)
 	subPath := c.GetString(ctx.SubPath)
-	targetURL := util.JoinURL(targetEndpoint, subPath)
+	targetURL, err := util.BuildUpstreamURL(targetEndpoint, subPath, c.Request.URL.RawQuery)
+	if err != nil {
+		logger.Warnf("Rejected upstream URL: endpoint=%q sub=%q query=%q err=%v",
+			targetEndpoint, subPath, c.Request.URL.RawQuery, err)
+		response.RespondBadRequestError(c)
+		return
+	}
 	c.Set(ctx.TargetURL, targetURL)
 
 	// construct new request
-	ctx := c.Request.Context()
-	req, err := http.NewRequestWithContext(ctx, c.Request.Method, targetURL, c.Request.Body)
+	reqCtx := c.Request.Context()
+	req, err := http.NewRequestWithContext(reqCtx, c.Request.Method, targetURL, c.Request.Body)
 	if err != nil {
 		logger.Errorf("Failed to create new request: %v", err)
 		response.RespondInternalError(c)
 		return
 	}
 
-	// copy headers
+	// copy headers (skip hop-by-hop headers)
 	for k, v := range c.Request.Header {
-		req.Header[k] = v
-	}
-
-	// create client
-	client := &http.Client{
-		Timeout: 0, // no timeout, let ctx control it
-		Transport: &http.Transport{
-			Proxy:               http.ProxyFromEnvironment,
-			DisableCompression:  true, // disable gzip, avoid stream cache
-			MaxIdleConnsPerHost: 50,
-		},
+		if isHopByHop(c.Request.Header, k) {
+			continue
+		}
+		req.Header[k] = append([]string(nil), v...)
 	}
 
 	// do request
-	resp, err := client.Do(req)
+	resp, err := proxyClient.Do(req)
 	if err != nil {
 		logger.Errorf("Failed to do request to target: %v", err)
 		response.RespondInternalError(c)
@@ -54,8 +93,11 @@ func ProxyHandler(c *gin.Context) {
 	}
 	defer resp.Body.Close()
 
-	// copy response headers
+	// copy response headers (skip hop-by-hop headers)
 	for k, v := range resp.Header {
+		if isHopByHop(resp.Header, k) {
+			continue
+		}
 		c.Writer.Header()[k] = v
 	}
 
